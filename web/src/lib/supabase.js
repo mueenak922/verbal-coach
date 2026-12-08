@@ -9,13 +9,51 @@ if (!url || !key) {
 
 export const supabase = createClient(url, key, { auth: { persistSession: false } })
 
-const LIST_COLUMNS = 'id,title,description,category,published_at,word_count,difficulty,ai_status,image,url'
+const LIST_COLUMNS = 'id,title,description,category,source,author,published_at,word_count,difficulty,ai_status,image,url,essay_url,part,part_count,essay_words'
 
-export async function listPassages({ category, search, limit = 60 } = {}) {
-  let q = supabase.from('passages').select(LIST_COLUMNS).order('published_at', { ascending: false }).limit(limit)
-  if (category && category !== 'all') q = q.eq('category', category)
+// Main categories shown in the app. Hindu has sub-sections; essays are one category each.
+export const SOURCES = [
+  { id: 'all', label: 'All' },
+  { id: 'hindu', label: 'Hindu' },
+  { id: 'the-guardian', label: 'The Guardian' },
+  { id: 'aeon', label: 'Aeon' },
+]
+export const HINDU_SECTIONS = ['all', 'editorial', 'opinion', 'op-ed', 'science', 'environment']
+
+/** 'The Hindu' -> 'Hindu', 'The Guardian' -> 'The Guardian', 'Aeon' -> 'Aeon' */
+export const sourceLabel = (p) => (p.source === 'The Hindu' || !p.source ? 'Hindu' : p.source)
+/** css-friendly id: hindu | the-guardian | aeon */
+export const sourceId = (p) => (p.source === 'The Guardian' ? 'the-guardian' : p.source === 'Aeon' ? 'aeon' : 'hindu')
+export const isEssay = (p) => !!p.essay_url && (p.part_count || 0) > 0
+
+/**
+ * source:   'all' | 'hindu' | 'the-guardian' | 'aeon'
+ * category: Hindu sub-section ('editorial', 'opinion', ...) when source is 'hindu'
+ * Essays appear once in lists (their Part 1 card links to the whole essay).
+ */
+export async function listPassages({ source = 'all', category, search, limit = 60 } = {}) {
+  let q = supabase.from('passages').select(LIST_COLUMNS)
+    .or('part.is.null,part.eq.1')
+    .order('published_at', { ascending: false }).limit(limit)
+  if (source === 'hindu') {
+    q = q.eq('source', 'The Hindu')
+    if (category && category !== 'all') q = q.eq('category', category)
+  } else if (source === 'the-guardian' || source === 'aeon') {
+    q = q.eq('category', source)
+  } else if (category && category !== 'all') {
+    q = q.eq('category', category)
+  }
   if (search) q = q.ilike('title', `%${search}%`)
   const { data, error } = await q
+  if (error) throw error
+  return data
+}
+
+/** All parts of one essay, in order (used for part navigation + the full-essay view). */
+export async function getEssayParts(essayUrl) {
+  const { data, error } = await supabase.from('passages')
+    .select('id,part,part_count,word_count,body,ai_status,vocab')
+    .eq('essay_url', essayUrl).order('part', { ascending: true })
   if (error) throw error
   return data
 }

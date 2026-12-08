@@ -5,7 +5,7 @@ const KEY = 'verbal-coach:v1'
 const DAY = 86400000
 const BOX_INTERVALS = [0, 1, 3, 7, 14, 30] // days, Leitner boxes 0..5
 
-const empty = () => ({ attempts: [], reads: {}, words: {} })
+const empty = () => ({ attempts: [], reads: {}, words: {}, essays: {} })
 
 let state = load()
 const listeners = new Set()
@@ -33,6 +33,15 @@ export function recordRead(passage, wpm) {
 export function recordAttempt({ passage, kind, score, total, byType = {} }) {
   const attempt = { id: crypto.randomUUID(), passageId: passage.id, title: passage.title, kind, score, total, byType, date: Date.now() }
   save({ ...state, attempts: [attempt, ...state.attempts].slice(0, 500) })
+}
+
+// ---------- long essays: remember the last part you opened (for "Continue part N")
+export function setEssayPart(essayUrl, part, partCount) {
+  if (!essayUrl || !part) return
+  const cur = state.essays?.[essayUrl]
+  if (cur && cur.part === part) return
+  const maxPart = Math.max(part, cur?.maxPart || 0)
+  save({ ...state, essays: { ...(state.essays || {}), [essayUrl]: { part, maxPart, partCount, date: Date.now() } } })
 }
 
 // ---------- word bank (spaced repetition)

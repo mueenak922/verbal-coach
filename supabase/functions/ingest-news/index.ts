@@ -1,8 +1,12 @@
-// Supabase Edge Function: ingest-news  (v3 – Groq + Gemini together)
+// Supabase Edge Function: ingest-news  (v4 – Hindu + The Guardian + Aeon, Groq + Gemini)
 // ------------------------------------------------------------------
-// 1. Reads The Hindu RSS feeds (editorials, opinion, science...)
-// 2. Downloads each new article and extracts the full text (JSON-LD articleBody)
-// 3. Stores it in public.passages
+// 1. Reads RSS feeds:
+//      Hindu        – editorials, opinion, science... (JSON-LD articleBody)
+//      The Guardian – The Long Read essays            (full text via Mozilla Readability)
+//      Aeon         – long-form essays                (full text via Mozilla Readability)
+// 2. Long essays (4-7k words) are split into exam-sized PARTS (~750 words), one row each,
+//    linked by essay_url so the app can also show the full essay.
+// 3. Stores everything in public.passages
 // 4. Generates RC questions + vocabulary with AI:
 //      Groq first (fast, strict JSON schema)  ->  Gemini as automatic fallback
 //    If one provider is rate-limited / failing, the other takes over.
@@ -22,6 +26,8 @@
 // SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are injected automatically.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
+import { Readability } from "npm:@mozilla/readability@0.6.0";
+import { parseHTML } from "npm:linkedom@0.18.15";
 
 const FEEDS: Record<string, string> = {
   editorial: "https://www.thehindu.com/opinion/editorial/feeder/default.rss",
@@ -30,6 +36,29 @@ const FEEDS: Record<string, string> = {
   science: "https://www.thehindu.com/sci-tech/science/feeder/default.rss",
   environment: "https://www.thehindu.com/sci-tech/energy-and-environment/feeder/default.rss",
 };
+
+// Long-form essay feeds. Full text is NOT in these feeds, so each essay page is fetched
+// and cleaned with Mozilla Readability (the engine behind Firefox Reader View).
+type EssayFeed = { source: string; category: string; url: string; accept: (link: string, title: string) => boolean };
+const ESSAY_FEEDS: EssayFeed[] = [
+  {
+    source: "The Guardian", category: "the-guardian",
+    url: "https://www.theguardian.com/news/series/the-long-read/rss",
+    // the feed also carries podcasts and interactive pages – keep real essays only
+    accept: (l, t) => l.startsWith("https://www.theguardian.com/") && !/\/(audio|video|gallery|ng-interactive|live)\//.test(l) && !/podcast/i.test(t),
+  },
+  {
+    source: "Aeon", category: "aeon",
+    url: "https://aeon.co/essays/feed.rss",
+    accept: (l) => l.startsWith("https://aeon.co/essays/"),
+  },
+];
+const MAX_NEW_ESSAYS_PER_FEED = 2; // keeps CPU time per run low (each essay ~30-90 ms to parse)
+const PART_TARGET_WORDS = 750;     // ~ CAT/GMAT RC passage length; also fits Groq's 8K tokens/min
+const MIN_ESSAY_WORDS = 800;
+const MAX_PARTS = 12;
+// The Guardian blocks browser-like "Mozilla/..." user agents on feeds; a plain RSS-reader UA is allowed.
+const UA_ESSAY = "VerbalCoach/1.0 (+personal learning project; RSS reader)";
 
 const MAX_NEW_PER_FEED = 4;      // new articles stored per feed per run
 const MAX_AI_PER_RUN = 4;        // passages enriched per cron run
@@ -72,8 +101,8 @@ function tag(xml: string, name: string): string | null {
 
 type FeedItem = { title: string; link: string; description: string; pubDate: string | null; image: string | null; category: string };
 
-async function readFeed(category: string, url: string): Promise<FeedItem[]> {
-  const res = await fetch(url, { headers: { "User-Agent": UA } });
+async function fetchFeedItems(category: string, url: string, ua: string): Promise<FeedItem[]> {
+  const res = await fetch(url, { headers: { "User-Agent": ua } });
   if (!res.ok) throw new Error(`${category} feed HTTP ${res.status}`);
   const xml = await res.text();
   const items = xml.match(/<item>[\s\S]*?<\/item>/g) ?? [];
@@ -84,7 +113,101 @@ async function readFeed(category: string, url: string): Promise<FeedItem[]> {
     pubDate: tag(it, "pubDate"),
     image: it.match(/<media:content[^>]*url="([^"]+)"/i)?.[1] ?? null,
     category,
-  })).filter((i) => i.title && i.link.startsWith("https://www.thehindu.com/"));
+  })).filter((i) => i.title && i.link);
+}
+
+async function readFeed(category: string, url: string): Promise<FeedItem[]> {
+  return (await fetchFeedItems(category, url, UA)).filter((i) => i.link.startsWith("https://www.thehindu.com/"));
+}
+
+// ---------------------------------------------------------------- long-form essays
+const PROMO = [
+  /^listen to our podcasts/i, /sign up to the long read/i, /long read magazine/i, /^follow the long read/i,
+  /^view image in fullscreen/i, /^(illustration|photograph|composite):/i, /^syndicate this essay/i,
+  /newsletter/i, /^published in association with/i, /^get aeon straight/i, /^aeon is published by/i, /^© aeon/i,
+];
+const wordCount = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
+
+/** Full essay text as clean plain-text paragraphs (no HTML is ever stored). */
+async function fetchEssay(url: string): Promise<{ paras: string[]; author: string | null; excerpt: string | null } | null> {
+  const res = await fetch(url, { headers: { "User-Agent": UA_ESSAY } });
+  if (!res.ok) return null;
+  const html = await res.text();
+  // deno-lint-ignore no-explicit-any
+  const page = parseHTML(html) as any;
+  const art = new Readability(page.document, { charThreshold: 500 }).parse();
+  if (!art?.content) return null;
+  // deno-lint-ignore no-explicit-any
+  const clean = parseHTML(`<div id="r">${art.content}</div>`) as any;
+  const paras: string[] = [];
+  // deno-lint-ignore no-explicit-any
+  for (const el of clean.document.querySelectorAll("p, blockquote, li") as any[]) {
+    if (el.tagName !== "P" && el.querySelector("p")) continue; // container – its <p> children are handled
+    if (el.closest("figure, figcaption, aside")) continue;      // captions / pull-outs
+    const txt = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+    if (!txt || PROMO.some((r) => r.test(txt))) continue;
+    const n = wordCount(txt);
+    if (n < 4) continue;
+    if (n < 15 && !/[.!?”"’)]$/.test(txt)) continue;     // headings / pull-quotes without punctuation
+    paras.push(txt);
+  }
+  return { paras, author: art.byline?.replace(/^by\s+/i, "").trim() || null, excerpt: art.excerpt?.trim() || null };
+}
+
+/** Split paragraphs into balanced parts of ~PART_TARGET_WORDS, never breaking a paragraph. */
+function splitIntoParts(paras: string[]): string[][] {
+  const total = paras.reduce((n, p) => n + wordCount(p), 0);
+  const count = Math.min(MAX_PARTS, Math.max(1, Math.round(total / PART_TARGET_WORDS)));
+  const target = total / count;
+  const parts: string[][] = [];
+  let cur: string[] = [], done = 0;
+  for (const p of paras) {
+    cur.push(p); done += wordCount(p);
+    if (parts.length < count - 1 && done >= target * (parts.length + 1)) { parts.push(cur); cur = []; }
+  }
+  if (cur.length) parts.push(cur);
+  return parts;
+}
+
+async function ingestEssays(report: { inserted: string[]; errors: string[] }) {
+  for (const feed of ESSAY_FEEDS) {
+    try {
+      const items = (await fetchFeedItems(feed.category, feed.url, UA_ESSAY)).filter((i) => feed.accept(i.link, i.title));
+      const { data: existing } = await supabase.from("passages").select("essay_url").in("essay_url", items.map((i) => i.link));
+      const known = new Set((existing ?? []).map((r) => r.essay_url));
+      const fresh = items.filter((i) => !known.has(i.link)).slice(0, MAX_NEW_ESSAYS_PER_FEED);
+      for (const it of fresh) {
+        const essay = await fetchEssay(it.link);
+        if (!essay) { report.errors.push(`${feed.source}: could not read ${it.link}`); continue; }
+        const essayWords = essay.paras.reduce((n, p) => n + wordCount(p), 0);
+        if (essayWords < MIN_ESSAY_WORDS) continue;
+        const parts = splitIntoParts(essay.paras);
+        const published = it.pubDate ? new Date(it.pubDate).toISOString() : new Date().toISOString();
+        const description = (essay.excerpt || decode(it.description).replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim().slice(0, 400);
+        const rows = parts.map((paras, i) => ({
+          url: `${it.link}#part-${i + 1}`,
+          essay_url: it.link,
+          part: i + 1,
+          part_count: parts.length,
+          essay_words: essayWords,
+          title: it.title,
+          description,
+          body: paras.join("\n\n"),
+          category: feed.category,
+          source: feed.source,
+          author: essay.author,
+          image: it.image,
+          published_at: published,
+          word_count: wordCount(paras.join(" ")),
+        }));
+        const { error } = await supabase.from("passages").insert(rows);
+        if (error && !error.message.includes("duplicate")) report.errors.push(`${feed.source}: ${error.message}`);
+        else if (!error) report.inserted.push(`${feed.source}: ${it.title} (${parts.length} parts, ${essayWords} words)`);
+      }
+    } catch (e) {
+      report.errors.push(`${feed.source}: ${String((e as Error).message ?? e)}`);
+    }
+  }
 }
 
 // Split on . ! ? followed by whitespace + a capital/digit (so "3.4" or "1.7°C" never split).
@@ -319,9 +442,11 @@ async function generateWithFallback(title: string, body: string, deadline: numbe
   throw new Error(errors.join(" | ").slice(0, 900));
 }
 
-async function enrich(row: { id: number; title: string; body: string; ai_attempts: number }, deadline: number) {
+type EnrichRow = { id: number; title: string; body: string; ai_attempts: number; part?: number | null; part_count?: number | null };
+async function enrich(row: EnrichRow, deadline: number) {
   try {
-    const ai = await generateWithFallback(row.title, row.body, deadline);
+    const title = row.part_count && row.part_count > 1 ? `${row.title} (part ${row.part} of ${row.part_count} of a longer essay)` : row.title;
+    const ai = await generateWithFallback(title, row.body, deadline);
     await supabase.from("passages").update({
       difficulty: ai.difficulty ?? null,
       gist: ai.gist ?? null,
@@ -336,8 +461,9 @@ async function enrich(row: { id: number; title: string; body: string; ai_attempt
     return { id: row.id, ok: true, model: ai.ai_model };
   } catch (e) {
     const msg = String((e as Error).message ?? e).slice(0, 900);
-    // Rate limits / time budget are temporary: don't burn an attempt for them.
-    const temporary = /rate limit|time budget|skipped \(rate limited\)/i.test(msg) && !/auth/i.test(msg);
+    // Rate limits, provider overload (HTTP 5xx / "high demand") and time budget are temporary:
+    // don't burn an attempt for them, the passage is simply retried on the next run.
+    const temporary = /rate limit|time budget|skipped \(rate limited\)|HTTP 5\d\d|high demand|overloaded|unavailable/i.test(msg) && !/auth/i.test(msg);
     const attempts = temporary ? row.ai_attempts : row.ai_attempts + 1;
     await supabase.from("passages").update({
       ai_status: attempts >= 3 ? "failed" : "pending",
@@ -375,14 +501,16 @@ async function ingest() {
       (report.errors as string[]).push(String((e as Error).message ?? e));
     }
   }
+  await ingestEssays(report as { inserted: string[]; errors: string[] });
   if (!configuredProviders().length) {
     report.ai = "skipped: no AI key (add GROQ_API_KEY and/or GEMINI_API_KEY)";
     return report;
   }
   const deadline = started + AI_TIME_BUDGET_MS;
   const { data: pending } = await supabase
-    .from("passages").select("id,title,body,ai_attempts")
-    .eq("ai_status", "pending").order("published_at", { ascending: false }).limit(MAX_AI_PER_RUN);
+    .from("passages").select("id,title,body,ai_attempts,part,part_count")
+    .eq("ai_status", "pending").order("published_at", { ascending: false }).order("part", { ascending: true, nullsFirst: true })
+    .limit(MAX_AI_PER_RUN);
   const ai = [];
   for (const row of pending ?? []) {
     if (Date.now() > deadline || benched.size >= configuredProviders().length) break;
@@ -412,7 +540,7 @@ Deno.serve(async (req) => {
     if (!payload.id) return json({ error: "id required" }, 400);
     if (!configuredProviders().length) return json({ ok: false, error: "AI is not configured yet (add GROQ_API_KEY and/or GEMINI_API_KEY)" }, 503);
     const { data: row } = await supabase.from("passages")
-      .select("id,title,body,ai_attempts,ai_status").eq("id", payload.id).single();
+      .select("id,title,body,ai_attempts,ai_status,part,part_count").eq("id", payload.id).single();
     if (!row) return json({ error: "not found" }, 404);
     if (row.ai_status === "done") return json({ id: row.id, ok: true, already: true });
     if (row.ai_attempts >= 5) return json({ error: "too many attempts" }, 429);

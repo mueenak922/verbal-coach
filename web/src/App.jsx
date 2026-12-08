@@ -36,7 +36,9 @@ export default function App() {
         </Routes>
       </main>
       <footer>
-        Passages from <a href="https://www.thehindu.com/opinion/editorial/" target="_blank" rel="noreferrer">The Hindu</a> for personal learning ·
+        Passages from <a href="https://www.thehindu.com/opinion/editorial/" target="_blank" rel="noreferrer">The Hindu</a>,{' '}
+        <a href="https://www.theguardian.com/news/series/the-long-read" target="_blank" rel="noreferrer">The Guardian Long Read</a> &{' '}
+        <a href="https://aeon.co/essays" target="_blank" rel="noreferrer">Aeon</a> for personal learning ·
         Questions by Groq + Gemini · Built with Supabase + Vercel
       </footer>
     </div>
