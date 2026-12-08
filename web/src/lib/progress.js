@@ -5,7 +5,7 @@ const KEY = 'verbal-coach:v1'
 const DAY = 86400000
 const BOX_INTERVALS = [0, 1, 3, 7, 14, 30] // days, Leitner boxes 0..5
 
-const empty = () => ({ attempts: [], reads: {}, words: {}, essays: {} })
+const empty = () => ({ attempts: [], reads: {}, words: {}, essays: {}, writing: [] })
 
 let state = load()
 const listeners = new Set()
@@ -44,6 +44,13 @@ export function setEssayPart(essayUrl, part, partCount) {
   save({ ...state, essays: { ...(state.essays || {}), [essayUrl]: { part, maxPart, partCount, date: Date.now() } } })
 }
 
+// ---------- active reading (AI-checked writing)
+/** exercise: gist | precis | map | tone | explain | predict;  mode: type | photo | speak */
+export function recordWriting({ passage, exercise, score, mode }) {
+  const entry = { id: crypto.randomUUID(), passageId: passage.id, title: passage.title, exercise, score, mode, date: Date.now() }
+  save({ ...state, writing: [entry, ...(state.writing || [])].slice(0, 300) })
+}
+
 // ---------- word bank (spaced repetition)
 export function addWord(entry) {
   const w = entry.word.toLowerCase().trim()
@@ -67,7 +74,8 @@ export function resetAll() { save(empty()) }
 const dayKey = (ts) => new Date(ts).toLocaleDateString('en-CA')
 
 export function stats(s) {
-  const days = new Set([...s.attempts.map((a) => dayKey(a.date)), ...Object.values(s.reads).map((r) => dayKey(r.date))])
+  const writing = s.writing || []
+  const days = new Set([...s.attempts.map((a) => dayKey(a.date)), ...Object.values(s.reads).map((r) => dayKey(r.date)), ...writing.map((w) => dayKey(w.date))])
   let streak = 0
   for (let d = new Date(); ; d = new Date(d.getTime() - DAY)) {
     if (days.has(dayKey(d))) streak++
@@ -91,5 +99,7 @@ export function stats(s) {
     words: Object.keys(s.words).length,
     due: dueWords(s).length,
     byType,
+    writingCount: writing.length,
+    writingAvg: writing.length ? Math.round((writing.reduce((n, w) => n + w.score, 0) / writing.length) * 10) / 10 : null,
   }
 }

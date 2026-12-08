@@ -7,10 +7,12 @@ import { Badges, fmtDate, fmtNum } from '../components/PassageCard.jsx'
 import WordPopup from '../components/WordPopup.jsx'
 import Quiz from '../components/Quiz.jsx'
 import { Cloze, Jumble } from '../components/Drills.jsx'
+import ActiveReading from '../components/ActiveReading.jsx'
 
 const TABS = [
   ['read', '📖 Read'],
   ['rc', '❓ RC Questions'],
+  ['write', '✍️ Write'],
   ['vocab', '🔤 Vocabulary'],
   ['cloze', '✏️ Cloze'],
   ['jumble', '🔀 Para-jumble'],
@@ -68,6 +70,7 @@ export default function Passage() {
               <div>{p.ai_status === 'done' && p.questions?.length ? <Quiz passage={pt} /> : <NeedsAI p={p} reload={load} />}</div>
             </div>
           )}
+          {tab === 'write' && <ActiveReading p={p} pt={pt} hasNext={essay && p.part < p.part_count} renderPassage={() => <PassageText p={p} />} />}
           {tab === 'vocab' && <VocabList p={p} reload={load} />}
           {tab === 'cloze' && <Cloze passage={pt} />}
           {tab === 'jumble' && <Jumble passage={pt} />}
