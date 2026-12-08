@@ -6,6 +6,7 @@ import Vocab from './pages/Vocab.jsx'
 import Progress from './pages/Progress.jsx'
 import { useProgress, stats } from './lib/progress.js'
 import InstallButton from './components/InstallButton.jsx'
+import LimitsBar from './components/LimitsBar.jsx'
 
 export default function App() {
   const s = stats(useProgress())
@@ -35,6 +36,7 @@ export default function App() {
           <Route path="*" element={<div className="card">Page not found.</div>} />
         </Routes>
       </main>
+      <LimitsBar />
       <footer>
         Passages from <a href="https://www.thehindu.com/opinion/editorial/" target="_blank" rel="noreferrer">The Hindu</a>,{' '}
         <a href="https://www.theguardian.com/news/series/the-long-read" target="_blank" rel="noreferrer">The Guardian Long Read</a> &{' '}

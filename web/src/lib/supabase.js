@@ -90,3 +90,31 @@ export function describeModel(aiModel) {
   const model = rest.join('/').split('/').pop()
   return { provider: provider === 'groq' ? 'Groq' : provider === 'gemini' ? 'Gemini' : provider, model }
 }
+
+// ---------- active reading + limits (edge function modes "check" and "usage")
+async function invokeFn(body) {
+  const { data, error } = await supabase.functions.invoke('ingest-news', { body })
+  if (error) {
+    let msg = error.message, extra = {}
+    try { const b = await error.context?.json(); if (b?.error) { msg = b.error; extra = b } } catch { /* ignore */ }
+    throw Object.assign(new Error(msg), extra)
+  }
+  return data
+}
+
+/** AI marks a typed or photographed answer. The passage text is read on the server from the id. */
+export async function checkAnswer({ id, exercise, answer, image, sentence }) {
+  const data = await invokeFn({ mode: 'check', id, exercise, answer: answer || undefined, image: image || undefined, sentence: sentence || undefined })
+  if (data && data.ok === false) throw new Error(data.error || 'Check failed')
+  return data
+}
+
+/** Counts for the Limits bar (no keys, no private text). Cached for 60 s. */
+let usageCache = null
+export async function getUsage(force = false) {
+  if (!force && usageCache && Date.now() - usageCache.t < 60000) return usageCache.data
+  const data = await invokeFn({ mode: 'usage' })
+  usageCache = { t: Date.now(), data }
+  return data
+}
+
