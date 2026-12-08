@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { getPassage, generateQuestions, getAiStatus } from '../lib/supabase.js'
-import { recordRead, addWord, useProgress } from '../lib/progress.js'
-import { sentences } from '../lib/drills.js'
-import { Badges, fmtDate } from '../components/PassageCard.jsx'
+import { getPassage, getEssayParts, generateQuestions, getAiStatus, isEssay, sourceLabel, sourceId } from '../lib/supabase.js'
+import { recordRead, addWord, useProgress, setEssayPart } from '../lib/progress.js'
+import { sentences, readingMinutes } from '../lib/drills.js'
+import { Badges, fmtDate, fmtNum } from '../components/PassageCard.jsx'
 import WordPopup from '../components/WordPopup.jsx'
 import Quiz from '../components/Quiz.jsx'
 import { Cloze, Jumble } from '../components/Drills.jsx'
@@ -21,34 +21,137 @@ export default function Passage() {
   const [p, setP] = useState(null)
   const [err, setErr] = useState(null)
   const [tab, setTab] = useState('read')
+  const [parts, setParts] = useState(null)   // all parts of a long essay
+  const [full, setFull] = useState(false)    // full-essay reading mode
 
   const load = () => getPassage(id).then(setP).catch((e) => setErr(e.message))
-  useEffect(() => { setP(null); setTab('read'); load() }, [id]) // eslint-disable-line
+  useEffect(() => { setP(null); setTab('read'); setFull(false); load(); window.scrollTo(0, 0) }, [id]) // eslint-disable-line
+
+  const essayUrl = p && isEssay(p) ? p.essay_url : null
+  useEffect(() => {
+    if (!essayUrl) { setParts(null); return }
+    getEssayParts(essayUrl).then(setParts).catch(() => setParts(null))
+  }, [essayUrl])
+  useEffect(() => { if (p && isEssay(p)) setEssayPart(p.essay_url, p.part, p.part_count) }, [p])
 
   if (err) return <div className="card error">{err}</div>
   if (!p) return <div className="muted">Loading passage…</div>
 
+  const essay = isEssay(p)
+  // Titles saved in your progress history include the part number for essays.
+  const pt = essay ? { ...p, title: `${p.title} · Part ${p.part}/${p.part_count}` } : p
+  const backTo = `/library${sourceId(p) === 'hindu' ? '?source=hindu' : `?source=${sourceId(p)}`}`
+
   return (
     <div className="stack">
-      <Link to="/library" className="muted">← All passages</Link>
+      <Link to={backTo} className="muted">← {sourceLabel(p)} passages</Link>
       <div>
         <Badges p={p} />
         <h1 className="ptitle">{p.title}</h1>
-        <p className="muted">{p.source} · {fmtDate(p.published_at)} · <a href={p.url} target="_blank" rel="noreferrer">Original article ↗</a></p>
+        <p className="muted">
+          {p.author && <>By <b className="byline-inline">{p.author}</b> · </>}
+          {p.source} · {fmtDate(p.published_at)} · <a href={p.essay_url || p.url} target="_blank" rel="noreferrer">{essay ? 'Original essay' : 'Original article'} ↗</a>
+        </p>
       </div>
-      <div className="tabs">
-        {TABS.map(([k, label]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{label}</button>)}
-      </div>
-      {tab === 'read' && <Reader p={p} onDone={() => setTab('rc')} />}
-      {tab === 'rc' && (
-        <div className="split">
-          <aside className="side-passage"><PassageText p={p} /></aside>
-          <div>{p.ai_status === 'done' && p.questions?.length ? <Quiz passage={p} /> : <NeedsAI p={p} reload={load} />}</div>
-        </div>
+
+      {essay && <EssayNav p={p} parts={parts} full={full} setFull={setFull} />}
+
+      {full && parts ? <FullEssay p={p} parts={parts} onPractise={() => setFull(false)} /> : (
+        <>
+          <div className="tabs">
+            {TABS.map(([k, label]) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{label}</button>)}
+          </div>
+          {tab === 'read' && <Reader p={pt} onDone={() => setTab('rc')} />}
+          {tab === 'rc' && (
+            <div className="split">
+              <aside className="side-passage"><PassageText p={p} /></aside>
+              <div>{p.ai_status === 'done' && p.questions?.length ? <Quiz passage={pt} /> : <NeedsAI p={p} reload={load} />}</div>
+            </div>
+          )}
+          {tab === 'vocab' && <VocabList p={p} reload={load} />}
+          {tab === 'cloze' && <Cloze passage={pt} />}
+          {tab === 'jumble' && <Jumble passage={pt} />}
+          {essay && <PartPager p={p} parts={parts} />}
+        </>
       )}
-      {tab === 'vocab' && <VocabList p={p} reload={load} />}
-      {tab === 'cloze' && <Cloze passage={p} />}
-      {tab === 'jumble' && <Jumble passage={p} />}
+    </div>
+  )
+}
+
+/** Part pills (1 2 3 …) + full-essay toggle, shown on every part of a long essay. */
+function EssayNav({ p, parts, full, setFull }) {
+  const list = parts || Array.from({ length: p.part_count }, (_, i) => ({ part: i + 1, id: null }))
+  return (
+    <div className="essaynav card">
+      <div className="essaynav-head">
+        <span className="muted small">
+          Long read · {fmtNum(p.essay_words)} words · ~{readingMinutes(p.essay_words)} min · split into {p.part_count} exam-sized parts
+        </span>
+        <button className={`btn small ${full ? 'primary' : ''}`} onClick={() => setFull(!full)} disabled={!parts}>
+          {full ? '✏️ Back to Part ' + p.part + ' practice' : '📜 Read full essay'}
+        </button>
+      </div>
+      <div className="partpills">
+        {list.map((x) => {
+          const cls = `partpill ${x.part === p.part && !full ? 'on' : ''} ${x.ai_status === 'done' ? 'ready' : ''}`
+          return x.id
+            ? <Link key={x.part} to={`/passage/${x.id}`} className={cls} title={x.ai_status === 'done' ? 'Questions ready' : 'Drills ready'}>Part {x.part}</Link>
+            : <span key={x.part} className={cls}>Part {x.part}</span>
+        })}
+      </div>
+    </div>
+  )
+}
+
+/** ← previous part / next part → at the bottom of each part. */
+function PartPager({ p, parts }) {
+  if (!parts) return null
+  const prev = parts.find((x) => x.part === p.part - 1)
+  const next = parts.find((x) => x.part === p.part + 1)
+  return (
+    <div className="partpager">
+      {prev ? <Link className="btn" to={`/passage/${prev.id}`}>← Part {prev.part}</Link> : <span />}
+      {next ? <Link className="btn primary" to={`/passage/${next.id}`}>Continue to Part {next.part} →</Link>
+        : <span className="ok">🎉 Last part – essay complete!</span>}
+    </div>
+  )
+}
+
+/** The whole essay on one page, with a reading-progress bar and a practice link after each part. */
+function FullEssay({ p, parts, onPractise }) {
+  const ref = useRef(null)
+  const [pct, setPct] = useState(0)
+  useEffect(() => {
+    const onScroll = () => {
+      const el = ref.current; if (!el) return
+      const r = el.getBoundingClientRect()
+      const total = r.height - window.innerHeight
+      setPct(Math.max(0, Math.min(100, total > 0 ? (-r.top / total) * 100 : 100)))
+    }
+    onScroll()
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => window.removeEventListener('scroll', onScroll)
+  }, [])
+  const vocab = useMemo(() => parts.flatMap((x) => x.vocab || []), [parts])
+  const whole = { id: `essay:${p.essay_url}`, title: `${p.title} (full essay)`, word_count: p.essay_words, vocab, body: parts.map((x) => x.body).join('\n\n') }
+  return (
+    <div className="stack" ref={ref}>
+      <div className="readprogress" aria-hidden><div style={{ width: `${pct}%` }} /></div>
+      <Reader p={whole} renderText={(highlight) => (
+        <>
+          {parts.map((x) => (
+            <section key={x.id} className="essaypart">
+              <div className="essaypart-head"><span>Part {x.part} of {p.part_count}</span><span className="muted small">{fmtNum(x.word_count)} words</span></div>
+              <PassageText p={{ ...x, vocab }} highlight={highlight} />
+              <div className="essaypart-foot">
+                {x.id === p.id
+                  ? <button className="btn small" onClick={onPractise}>✏️ Practise Part {x.part}: questions, vocab, cloze →</button>
+                  : <Link className="btn small" to={`/passage/${x.id}`}>✏️ Practise Part {x.part}: questions, vocab, cloze →</Link>}
+              </div>
+            </section>
+          ))}
+        </>
+      )} />
     </div>
   )
 }
@@ -84,7 +187,7 @@ function PassageText({ p, highlight = false }) {
   )
 }
 
-function Reader({ p, onDone }) {
+function Reader({ p, onDone, renderText }) {
   const progress = useProgress()
   const [start, setStart] = useState(null)
   const [now, setNow] = useState(Date.now())
@@ -112,8 +215,8 @@ function Reader({ p, onDone }) {
         <label className="toggle"><input type="checkbox" checked={highlight} onChange={(e) => setHighlight(e.target.checked)} disabled={!p.vocab?.length} /> Highlight key vocabulary</label>
       </div>
       <p className="tip">💡 Tap any word to see its meaning and save it to your word bank. While reading, ask: <i>What is the author's main claim? What evidence is given? What is the tone?</i></p>
-      <article className="card reading"><PassageText p={p} highlight={highlight} /></article>
-      <button className="btn primary wide" onClick={onDone}>Answer the questions →</button>
+      <article className="card reading">{renderText ? renderText(highlight) : <PassageText p={p} highlight={highlight} />}</article>
+      {onDone && <button className="btn primary wide" onClick={onDone}>Answer the questions →</button>}
     </div>
   )
 }
